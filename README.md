@@ -105,7 +105,7 @@ per quality, and the whole `check_update` flow with injected fakes.
   downloads with the current binary.
 - **Manual host test** (framed `version` request through the real wrapper):
   ```
-  python -c "import sys,subprocess; sys.path.insert(0,'host'); import host; p=subprocess.run(['cmd','/c','host/host_entry.cmd'], input=host.encode_message({'action':'version'}), capture_output=True); print(p.stdout[4:].decode())"
+  python -c "import sys,subprocess; sys.path.insert(0,'host'); import host; p=subprocess.run(['cmd','/c','host\\host_entry.cmd'], input=host.encode_message({'action':'version'}), capture_output=True); print(p.stdout[4:].decode())"
   ```
 - **yt-dlp errors on some videos** — run the update check again; YouTube
   breaks often and the whole point of the update checker is to stay current.

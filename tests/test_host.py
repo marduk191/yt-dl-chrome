@@ -7,6 +7,8 @@ check_update flow with injected fakes.
 import io
 import json
 import struct
+import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -284,3 +286,45 @@ class TestDispatch:
         assert host.main(stdin, stdout) == 0
         stdout.seek(0)
         assert host.read_message(stdout) == {"type": "version", "version": "7.7.7"}
+
+
+# ------------------------------------------------- end-to-end framing (subprocess)
+
+class TestSubprocessFraming:
+    """Chrome-style round-trip through the real host_entry.cmd wrapper."""
+
+    ENTRY = Path(__file__).resolve().parent.parent / "host" / "host_entry.cmd"
+
+    def _round_trip(self, proc, msg):
+        proc.stdin.write(host.encode_message(msg))
+        proc.stdin.flush()
+        hdr = proc.stdout.read(4)
+        assert len(hdr) == 4, "short length prefix"
+        (ln,) = struct.unpack("<I", hdr)
+        assert 0 < ln < 16 * 1024 * 1024, f"implausible frame length {ln}"
+        body = proc.stdout.read(ln)
+        assert len(body) == ln, "truncated frame body"
+        return json.loads(body)
+
+    def test_version_round_trip_through_host_entry(self):
+        assert self.ENTRY.exists(), self.ENTRY
+        proc = subprocess.Popen(
+            ["cmd", "/c", str(self.ENTRY)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            expected = {"type": "version", "version": host.get_local_version()}
+            got = self._round_trip(proc, {"action": "version"})
+            assert got == expected
+            # the loop keeps framing across requests on one connection
+            assert self._round_trip(proc, {"action": "version"}) == expected
+            # unknown action -> well-framed error, loop survives
+            err = self._round_trip(proc, {"action": "frobnicate"})
+            assert err["type"] == "error" and "frobnicate" in err["error"]
+        finally:
+            proc.stdin.close()
+            try:
+                assert proc.wait(timeout=15) == 0
+            finally:
+                proc.kill()
