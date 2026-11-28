@@ -473,3 +473,60 @@ class TestSink:
         sink({"type": "progress", "percent": 1})   # must not raise
         assert sink.connected is False
         sink({"type": "done", "returncode": 0})     # no-op, still must not raise
+
+
+# ------------------------------------------------- real format list (popup probe)
+
+class TestQualityHeights:
+    """The popup offers the resolutions the video actually has."""
+
+    def test_parse_quality_height(self):
+        assert host.parse_quality_height("1080p") == 1080
+        assert host.parse_quality_height("720p") == 720
+        assert host.parse_quality_height("480p") == 480
+        assert host.parse_quality_height("2160p") == 2160
+        assert host.parse_quality_height("best") is None
+        assert host.parse_quality_height("audio") is None
+        assert host.parse_quality_height("4k") is None
+
+    def test_arbitrary_height_builds_selector(self):
+        args = host.build_download_args("http://x/v", "480p", outdir="/tmp/audit-out")
+        assert args[args.index("-f") + 1] == "bestvideo[height<=480]+bestaudio/best"
+        assert "--merge-output-format" in args
+
+    def test_still_rejects_nonsense_quality(self):
+        with pytest.raises(ValueError):
+            host.build_download_args("http://x/v", "4k", outdir="/tmp/audit-out")
+        with pytest.raises(ValueError):
+            host.build_download_args("http://x/v", "1080", outdir="/tmp/audit-out")
+
+
+class TestSummarizeFormats:
+    INFO = {
+        "title": "T",
+        "duration": 125,
+        "formats": [
+            {"format_id": "137", "ext": "mp4", "height": 1080,
+             "vcodec": "avc1", "acodec": "none"},
+            {"format_id": "136", "ext": "mp4", "height": 720,
+             "vcodec": "avc1", "acodec": "none"},
+            {"format_id": "140", "ext": "m4a", "height": None,
+             "vcodec": "none", "acodec": "mp4a"},
+        ],
+    }
+
+    def test_heights_sorted_desc_and_audio_flag(self):
+        s = host.summarize_formats(self.INFO)
+        assert s["heights"] == [1080, 720]
+        assert s["audio_only"] is True
+        assert s["exts"] == ["m4a", "mp4"]
+        assert s["title"] == "T"
+        assert s["duration"] == 125
+        assert s["video_count"] == 2
+        assert len(s["formats"]) == 3
+
+    def test_no_formats_is_not_an_error(self):
+        s = host.summarize_formats({})
+        assert s["heights"] == []
+        assert s["audio_only"] is False
+        assert s["formats"] == []

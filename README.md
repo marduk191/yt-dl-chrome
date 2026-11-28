@@ -65,7 +65,10 @@ will not pick up the new registration.
 **Step 4 — Open Chrome and test**
 
 Open a `youtube.com/watch?v=...` page, click the extension icon, pick a
-quality, hit **Download**. Files land in your **Downloads** folder.
+quality, hit **Download**. The popup asks yt-dlp what the video actually has
+and lists those exact resolutions (e.g. `1080p`, `720p`, `480p`) plus
+**Best available** and **Audio only (m4a)**; if the host can't be reached it
+falls back to Best/1080p/720p/Audio. Files land in your **Downloads** folder.
 On startup the extension also auto-checks GitHub for a newer
 `yt-dlp.exe` and downloads it into `tools\` when outdated (first run
 downloads it if missing). Force a check any time:

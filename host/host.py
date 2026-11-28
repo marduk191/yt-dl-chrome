@@ -44,6 +44,20 @@ MAX_MESSAGE_BYTES = 1024 * 1024      # native messaging inbound cap
 
 QUALITY_HEIGHTS = {"1080p": 1080, "720p": 720}
 VALID_QUALITIES = ("best", "1080p", "720p", "audio")
+_HEIGHT_RE = re.compile(r"^(\d{3,4})p$")
+
+
+def parse_quality_height(quality: str):
+    """Max height for a quality token ('1080p', '720p', '480p', ...).
+
+    Returns None for 'best' / 'audio'. Any 3-4 digit height is accepted so
+    the popup can offer exactly the resolutions the video actually has.
+    """
+    q = str(quality or "").strip().lower()
+    if q in QUALITY_HEIGHTS:
+        return QUALITY_HEIGHTS[q]
+    m = _HEIGHT_RE.match(q)
+    return int(m.group(1)) if m else None
 
 
 def output_dir() -> Path:
@@ -288,16 +302,17 @@ def build_download_args(url: str, quality: str = "best", outdir=None,
                         exe_path=YTDLP_PATH) -> list:
     """Build the yt-dlp argv for a quality choice.
 
-    quality: "best" | "1080p" | "720p" | "audio" (m4a extraction).
+    quality: "best" | "audio" (m4a extraction) | "<height>p" (e.g. "1080p").
     """
-    if quality not in VALID_QUALITIES:
-        raise ValueError(f"unknown quality {quality!r} (want one of {VALID_QUALITIES})")
+    height = parse_quality_height(quality)
+    if quality not in VALID_QUALITIES and height is None:
+        raise ValueError(f"unknown quality {quality!r} (want best, audio, or <height>p)")
     outdir = Path(outdir) if outdir is not None else output_dir()
     args = [str(exe_path)]
     if quality == "audio":
         args += ["-f", "bestaudio", "-x", "--audio-format", "m4a"]
-    elif quality in QUALITY_HEIGHTS:
-        args += ["-f", f"bestvideo[height<={QUALITY_HEIGHTS[quality]}]+bestaudio/best",
+    elif height is not None:
+        args += ["-f", f"bestvideo[height<={height}]+bestaudio/best",
                  "--merge-output-format", "mp4"]
     else:  # best
         args += ["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4"]
@@ -355,19 +370,27 @@ def run_download(url: str, quality: str, send, exe_path=YTDLP_PATH,
     return rc
 
 
-def probe(url: str, exe_path=YTDLP_PATH) -> dict:
-    """`yt-dlp -J` format listing summary for a URL."""
-    proc = subprocess.run(
-        [str(exe_path), "-J", "--no-playlist", url],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=120, creationflags=_creation_flags(),
+def summarize_formats(info: dict) -> dict:
+    """Turn `yt-dlp -J` output into a compact summary for the popup.
+
+    Pure function (no subprocess) so it can be unit-tested.
+    """
+    formats = info.get("formats") or []
+    heights = sorted({int(f["height"]) for f in formats if f.get("height")},
+                     reverse=True)
+    exts = sorted({f.get("ext") for f in formats if f.get("ext")})
+    audio_only = any(
+        (f.get("vcodec") in (None, "none")) and (f.get("acodec") not in (None, "none"))
+        for f in formats
     )
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "yt-dlp probe failed").strip()[-500:])
-    info = json.loads(proc.stdout)
+    video_formats = [f for f in formats if f.get("height")]
     return {
         "title": info.get("title"),
         "duration": info.get("duration"),
+        "heights": heights,
+        "exts": exts,
+        "audio_only": audio_only,
+        "video_count": len(video_formats),
         "formats": [
             {
                 "format_id": f.get("format_id"),
@@ -377,9 +400,21 @@ def probe(url: str, exe_path=YTDLP_PATH) -> dict:
                 "acodec": f.get("acodec"),
                 "note": f.get("format_note"),
             }
-            for f in info.get("formats", [])
+            for f in formats
         ],
     }
+
+
+def probe(url: str, exe_path=YTDLP_PATH) -> dict:
+    """`yt-dlp -J` format listing summary for a URL."""
+    proc = subprocess.run(
+        [str(exe_path), "-J", "--no-playlist", url],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120, creationflags=_creation_flags(),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "yt-dlp probe failed").strip()[-500:])
+    return summarize_formats(json.loads(proc.stdout))
 
 
 # --------------------------------------------------------------------------
