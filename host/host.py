@@ -47,9 +47,28 @@ VALID_QUALITIES = ("best", "1080p", "720p", "audio")
 
 
 def output_dir() -> Path:
-    """Default download directory: %USERPROFILE%\\Videos\\yt-dlp."""
+    """Default download directory: the user's Downloads folder.
+
+    Resolved from the Windows shell (HKCU User Shell Folders) so redirected
+    or OneDrive-mapped Downloads folders are honored; falls back to
+    %USERPROFILE%\\Downloads.
+    """
+    if os.name == "nt":
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+            ) as key:
+                raw, _ = winreg.QueryValueEx(key, "{374DE290-123F-4564-7B06-D172DFB62766}")
+            path = Path(os.path.expandvars(raw))
+            if path.is_absolute():
+                return path
+        except OSError:
+            pass
     base = os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home())
-    return Path(base) / "Videos" / "yt-dlp"
+    return Path(base) / "Downloads"
 
 
 def _creation_flags() -> int:

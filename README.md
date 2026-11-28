@@ -11,7 +11,7 @@ self-updates the binary.
 Chrome popup ──connectNative──▶ host/host_entry.cmd ─▶ host/host.py
                                                         │ spawns
                                                         ▼
-                                             tools\yt-dlp.exe ──▶ %USERPROFILE%\Videos\yt-dlp\
+                                             tools\yt-dlp.exe ──▶ Downloads folder
 ```
 
 ## Layout
@@ -74,8 +74,9 @@ python -c "import sys; sys.path.insert(0,'host'); import host, json; print(host.
 
 Open any `youtube.com/watch?v=...` page, click the extension icon, pick a
 quality (**Best**, **1080p**, **720p**, **Audio only (m4a)**) and hit
-**Download**. Progress streams live into the bar; files land in
-`%USERPROFILE%\Videos\yt-dlp\`.
+**Download**. Progress streams live into the bar; files land in your
+Windows **Downloads** folder (resolved via the shell, so a redirected or
+OneDrive-mapped Downloads folder is honored).
 
 ## Tests
 

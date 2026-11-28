@@ -8,6 +8,8 @@ import io
 import json
 import struct
 import subprocess
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -170,10 +172,29 @@ class TestDownloadArgs:
         with pytest.raises(ValueError):
             host.build_download_args("http://x/v", "4k", outdir=self.OUT)
 
-    def test_default_outdir_uses_userprofile_videos(self, monkeypatch, tmp_path):
+    def test_default_outdir_falls_back_to_downloads(self, monkeypatch, tmp_path):
         monkeypatch.setenv("USERPROFILE", str(tmp_path))
+        broken_reg = types.ModuleType("winreg")
+        broken_reg.HKEY_CURRENT_USER = 1
+        def _raise(*a, **k):
+            raise OSError("no registry")
+        broken_reg.OpenKey = _raise
+        monkeypatch.setitem(sys.modules, "winreg", broken_reg)
         a = host.build_download_args("http://x/v", "best")
-        assert self._find(a, "-P") == str(tmp_path / "Videos" / "yt-dlp")
+        assert self._find(a, "-P") == str(tmp_path / "Downloads")
+
+    def test_default_outdir_uses_registry_downloads(self, monkeypatch, tmp_path):
+        # Simulates a redirected/OneDrive Downloads folder via User Shell Folders.
+        fake_reg = types.ModuleType("winreg")
+        fake_reg.HKEY_CURRENT_USER = 1
+        class _Key:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        fake_reg.OpenKey = lambda *a, **k: _Key()
+        fake_reg.QueryValueEx = lambda key, name: (str(tmp_path / "DL"), 1)
+        monkeypatch.setitem(sys.modules, "winreg", fake_reg)
+        a = host.build_download_args("http://x/v", "best")
+        assert self._find(a, "-P") == str(tmp_path / "DL")
 
 
 # ---------------------------------------------------------------- progress parsing
