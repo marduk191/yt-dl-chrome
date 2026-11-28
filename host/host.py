@@ -1,0 +1,374 @@
+"""Native messaging host for the "yt-dlp Downloader" Chrome extension.
+
+Implements the Chrome Native Messaging protocol (4-byte little-endian
+length prefix + UTF-8 JSON payload) and the host actions:
+
+  * check_update -- headline feature: query the GitHub releases API for
+    the latest yt-dlp release and self-update tools/yt-dlp.exe.
+  * download     -- run yt-dlp.exe on a URL, streaming progress back.
+  * probe        -- `yt-dlp -J` format listing for a URL.
+  * version      -- local yt-dlp.exe version string.
+
+All logic lives in importable functions with no import-time side
+effects so the test suite can unit-test version comparison, GitHub API
+parsing, framing and command construction with fake streams.
+
+Stdlib-only (urllib, json, struct, subprocess).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+# --------------------------------------------------------------------------
+# Paths — all resolved relative to this file / %USERPROFILE%, never hardcoded.
+# --------------------------------------------------------------------------
+
+HOST_DIR = Path(__file__).resolve().parent
+ROOT_DIR = HOST_DIR.parent
+TOOLS_DIR = ROOT_DIR / "tools"
+YTDLP_PATH = TOOLS_DIR / "yt-dlp.exe"
+
+GITHUB_LATEST_URL = "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest"
+ASSET_NAME = "yt-dlp.exe"
+USER_AGENT = "yt-dl-chrome-native-host"
+MIN_BINARY_BYTES = 10 * 1024 * 1024  # downloaded binary must be larger than this
+MAX_MESSAGE_BYTES = 1024 * 1024      # native messaging inbound cap
+
+QUALITY_HEIGHTS = {"1080p": 1080, "720p": 720}
+VALID_QUALITIES = ("best", "1080p", "720p", "audio")
+
+
+def output_dir() -> Path:
+    """Default download directory: %USERPROFILE%\\Videos\\yt-dlp."""
+    base = os.environ.get("USERPROFILE") or os.environ.get("HOME") or str(Path.home())
+    return Path(base) / "Videos" / "yt-dlp"
+
+
+def _creation_flags() -> int:
+    # Don't flash console windows for spawned processes on Windows.
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+
+# --------------------------------------------------------------------------
+# Version handling
+# --------------------------------------------------------------------------
+
+_DIGITS = re.compile(r"\d+")
+
+
+def parse_version(text: str) -> tuple:
+    """Parse a dotted version string into a comparable tuple of ints.
+
+    Tolerates a leading 'v', trailing junk (e.g. '2026.01.01.1.dev'), and
+    short versions (padded with zeros). Non-numeric components -> 0.
+    """
+    parts = []
+    for comp in str(text or "").strip().lstrip("vV").split("."):
+        m = _DIGITS.match(comp.strip())
+        parts.append(int(m.group()) if m else 0)
+    if not parts or parts == [0] and not str(text or "").strip("0."):
+        parts = [0, 0, 0]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts)
+
+
+def version_is_newer(remote, local) -> bool:
+    """True if `remote` is strictly newer than `local` (dot-separated ints)."""
+    return parse_version(remote) > parse_version(local)
+
+
+def get_local_version(exe_path=YTDLP_PATH) -> str:
+    """Local yt-dlp version via `<exe> --version`; missing binary -> '0.0.0'."""
+    exe_path = Path(exe_path)
+    if not exe_path.exists():
+        return "0.0.0"
+    try:
+        proc = subprocess.run(
+            [str(exe_path), "--version"],
+            capture_output=True, text=True, timeout=30,
+            creationflags=_creation_flags(),
+        )
+        out = (proc.stdout or "").strip()
+        return out.splitlines()[0].strip() if out else "0.0.0"
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return "0.0.0"
+
+
+# --------------------------------------------------------------------------
+# Native messaging framing
+# --------------------------------------------------------------------------
+
+def encode_message(obj) -> bytes:
+    """JSON-encode `obj` and prefix with a 4-byte little-endian length."""
+    payload = json.dumps(obj).encode("utf-8")
+    return struct.pack("<I", len(payload)) + payload
+
+
+def _read_exactly(stream, n: int):
+    data = b""
+    while len(data) < n:
+        chunk = stream.read(n - len(data))
+        if not chunk:  # EOF
+            return None
+        data += chunk
+    return data
+
+
+def read_message(stream):
+    """Read one length-prefixed JSON message from a binary stream.
+
+    Returns None on clean EOF (no partial message), raises ValueError on
+    a malformed/truncated frame.
+    """
+    header = _read_exactly(stream, 4)
+    if header is None:
+        return None
+    (length,) = struct.unpack("<I", header)
+    if length == 0 or length > MAX_MESSAGE_BYTES:
+        raise ValueError(f"bad native messaging frame length: {length}")
+    payload = _read_exactly(stream, length)
+    if payload is None:
+        raise ValueError("truncated native messaging frame")
+    return json.loads(payload.decode("utf-8"))
+
+
+def write_message(stream, obj) -> None:
+    stream.write(encode_message(obj))
+    stream.flush()
+
+
+# --------------------------------------------------------------------------
+# GitHub release parsing / self-update
+# --------------------------------------------------------------------------
+
+def parse_release(release: dict) -> dict:
+    """Extract {version, tag, url} from a GitHub releases/latest response.
+
+    `url` is the browser_download_url of the `yt-dlp.exe` asset (None if absent).
+    """
+    tag = str(release.get("tag_name", ""))
+    url = None
+    for asset in release.get("assets") or []:
+        if asset.get("name") == ASSET_NAME:
+            url = asset.get("browser_download_url")
+            break
+    return {"version": tag.lstrip("vV"), "tag": tag, "url": url}
+
+
+def fetch_latest_release(url: str = GITHUB_LATEST_URL) -> dict:
+    """GET the GitHub releases/latest JSON (User-Agent header is required)."""
+    req = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.load(resp)
+
+
+def download_file(url: str, dest) -> None:
+    """Stream `url` to file `dest` (overwrites)."""
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as fh:
+        shutil.copyfileobj(resp, fh, length=1024 * 1024)
+
+
+def replace_binary(new_path, target=YTDLP_PATH) -> None:
+    """Atomically-ish replace `target` with `new_path` (Windows-safe).
+
+    Renames the old binary to *.old, moves the new one in, deletes *.old.
+    """
+    new_path, target = Path(new_path), Path(target)
+    if target.exists():
+        old = target.with_name(target.name + ".old")
+        try:
+            os.remove(old)
+        except FileNotFoundError:
+            pass
+        os.rename(target, old)
+        try:
+            os.replace(new_path, target)
+        finally:
+            try:
+                os.remove(old)
+            except OSError:
+                pass  # still in use by a running process; harmless
+    else:
+        os.replace(new_path, target)
+
+
+def check_update(exe_path=YTDLP_PATH, fetch=None, downloader=None) -> dict:
+    """Check GitHub for a newer yt-dlp release and self-update if needed.
+
+    Returns {updated, from, to, error}. `fetch`/`downloader` are
+    injectable for tests.
+    """
+    result = {"updated": False, "from": None, "to": None, "error": None}
+    try:
+        release = parse_release(fetch() if fetch is not None else fetch_latest_release())
+        result["to"] = release["version"]
+        local = get_local_version(exe_path)
+        result["from"] = local
+        if not version_is_newer(release["version"], local):
+            return result
+        if not release["url"]:
+            result["error"] = f"'{ASSET_NAME}' asset not found in latest release"
+            return result
+        exe = Path(exe_path)
+        tmp = exe.with_name(exe.name + ".new")
+        (downloader if downloader is not None else download_file)(release["url"], tmp)
+        if not tmp.exists() or tmp.stat().st_size <= MIN_BINARY_BYTES:
+            result["error"] = "downloaded binary missing or smaller than 10 MB"
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return result
+        replace_binary(tmp, exe)
+        result["updated"] = True
+    except Exception as exc:  # never crash the host over a failed update
+        result["error"] = str(exc)
+    return result
+
+
+# --------------------------------------------------------------------------
+# Download / probe
+# --------------------------------------------------------------------------
+
+def build_download_args(url: str, quality: str = "best", outdir=None,
+                        exe_path=YTDLP_PATH) -> list:
+    """Build the yt-dlp argv for a quality choice.
+
+    quality: "best" | "1080p" | "720p" | "audio" (m4a extraction).
+    """
+    if quality not in VALID_QUALITIES:
+        raise ValueError(f"unknown quality {quality!r} (want one of {VALID_QUALITIES})")
+    outdir = Path(outdir) if outdir is not None else output_dir()
+    args = [str(exe_path)]
+    if quality == "audio":
+        args += ["-f", "bestaudio", "-x", "--audio-format", "m4a"]
+    elif quality in QUALITY_HEIGHTS:
+        args += ["-f", f"bestvideo[height<={QUALITY_HEIGHTS[quality]}]+bestaudio/best",
+                 "--merge-output-format", "mp4"]
+    else:  # best
+        args += ["-f", "bestvideo+bestaudio/best", "--merge-output-format", "mp4"]
+    args += ["--newline", "--no-playlist", "-P", str(outdir), url]
+    return args
+
+
+PERCENT_RE = re.compile(r"\[download\]\s+([\d.]+)%")
+DEST_RE = re.compile(r"\[(?:download|ExtractAudio)\] Destination: (.+)")
+DONE_RE = re.compile(r"\[download\] (.+?) has already been downloaded")
+MERGE_RE = re.compile(r'\[Merger\] Merging formats into "(.+)"')
+WORK_RE = re.compile(r"\[(Merger|ExtractAudio|ffmpeg|Fixup)\]", re.IGNORECASE)
+
+
+def run_download(url: str, quality: str, send, exe_path=YTDLP_PATH,
+                 outdir=None) -> int:
+    """Run yt-dlp, streaming progress dicts to `send`. Returns exit code."""
+    args = build_download_args(url, quality, outdir=outdir, exe_path=exe_path)
+    Path(args[args.index("-P") + 1]).mkdir(parents=True, exist_ok=True)
+    proc = subprocess.Popen(
+        args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+        creationflags=_creation_flags(),
+    )
+    percent = 0.0
+    dest = None
+    for line in (proc.stdout or []):
+        line = line.rstrip("\r\n")
+        if not line:
+            continue
+        m = PERCENT_RE.search(line)
+        if m:
+            percent = float(m.group(1))
+            send({"type": "progress", "percent": percent, "status": line})
+        elif WORK_RE.search(line):
+            send({"type": "progress", "percent": percent, "status": line})
+        d = MERGE_RE.search(line) or DEST_RE.search(line) or DONE_RE.search(line)
+        if d:
+            dest = d.group(1).strip()
+    rc = proc.wait()
+    send({"type": "done", "returncode": rc, "output": dest,
+          "status": "complete" if rc == 0 else f"failed (exit {rc})"})
+    return rc
+
+
+def probe(url: str, exe_path=YTDLP_PATH) -> dict:
+    """`yt-dlp -J` format listing summary for a URL."""
+    proc = subprocess.run(
+        [str(exe_path), "-J", "--no-playlist", url],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120, creationflags=_creation_flags(),
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "yt-dlp probe failed").strip()[-500:])
+    info = json.loads(proc.stdout)
+    return {
+        "title": info.get("title"),
+        "duration": info.get("duration"),
+        "formats": [
+            {
+                "format_id": f.get("format_id"),
+                "ext": f.get("ext"),
+                "height": f.get("height"),
+                "vcodec": f.get("vcodec"),
+                "acodec": f.get("acodec"),
+                "note": f.get("format_note"),
+            }
+            for f in info.get("formats", [])
+        ],
+    }
+
+
+# --------------------------------------------------------------------------
+# Dispatch / main loop
+# --------------------------------------------------------------------------
+
+def handle_message(msg: dict) -> dict:
+    """Synchronous one-shot actions (download is handled by main() itself)."""
+    action = msg.get("action")
+    if action == "version":
+        return {"type": "version", "version": get_local_version()}
+    if action == "check_update":
+        return {"type": "update", **check_update()}
+    if action == "probe":
+        return {"type": "probe", **probe(msg["url"])}
+    return {"type": "error", "error": f"unknown action: {action!r}"}
+
+
+def main(stdin=None, stdout=None) -> int:
+    stdin = stdin if stdin is not None else sys.stdin.buffer
+    stdout = stdout if stdout is not None else sys.stdout.buffer
+    while True:
+        try:
+            msg = read_message(stdin)
+        except ValueError:
+            return 1
+        if msg is None:
+            return 0  # Chrome closed the pipe
+        try:
+            if msg.get("action") == "download":
+                def send(obj):
+                    write_message(stdout, obj)
+                run_download(msg["url"], msg.get("quality", "best"), send)
+            else:
+                write_message(stdout, handle_message(msg))
+        except Exception as exc:
+            try:
+                write_message(stdout, {"type": "error", "error": str(exc)})
+            except OSError:
+                return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

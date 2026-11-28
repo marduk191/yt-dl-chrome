@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "yt-dlp Downloader",
+  "version": "1.0.0",
+  "description": "Download YouTube videos via the yt-dlp.exe binary through a native messaging host, with automatic yt-dlp self-updates.",
+  "permissions": ["nativeMessaging", "storage", "activeTab"],
+  "host_permissions": ["*://*.youtube.com/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "yt-dlp Downloader"
+  }
+}

@@ -22,6 +22,8 @@ If the stop condition appears to be met, the leader should raise a motion for th
 
 Assign tasks by role name (e.g. `assignee='developer'`). The system routes to the correct worker automatically.
 
+**Last heartbeat:** 2026-11-28T05:14:37.699355+00:00
+
 ## Workflow
 
 1. Check your assigned tasks with `agora_project_status` or `hermes kanban list`.
