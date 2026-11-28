@@ -4,6 +4,6 @@
     "path":  "L:\\yt-dl_chrome\\host\\host_entry.cmd",
     "type":  "stdio",
     "allowed_origins":  [
-                            "chrome-extension://REPLACE_WITH_EXTENSION_ID/"
+                            "chrome-extension://aefnabhhpdkafjeemafmbpjichpkinlh/"
                         ]
 }

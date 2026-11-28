@@ -58,7 +58,8 @@ function startDownload(url, quality) {
     const err = chrome.runtime.lastError;
     if (err) {
       setStatus(`Native host error: ${err.message}\n` +
-                "Is the host installed? Run install/install.ps1.");
+                "Fix: run install\\install.ps1 -ExtensionId <your ID from chrome://extensions>, " +
+                "then FULLY quit Chrome (menu Exit) and reopen. See README Install steps 2-3.");
       $("download").disabled = false;
     }
     port = null;

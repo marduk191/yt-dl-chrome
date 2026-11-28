@@ -30,53 +30,50 @@ Chrome popup ──connectNative──▶ host/host_entry.cmd ─▶ host/host.p
 - Python 3 on `PATH` (the host is stdlib-only — no pip installs needed)
 - `ffmpeg` on `PATH` for merging video+audio (yt-dlp requirement)
 
-## Install
+## Install — do these 4 steps IN THIS ORDER
 
-### 1. Load the extension
+> The extension ID only exists *after* you load the extension, and Chrome
+> only reads the host registration *at startup*. Skipping or reordering a
+> step gives "Native host error" / "Access … forbidden".
 
-1. Open `chrome://extensions`, enable **Developer mode** (top right).
-2. **Load unpacked** → select this repo's `extension/` folder.
-3. Copy the extension **ID** shown on the card (32 lowercase letters,
-   e.g. `pfnedlkajmdfebmgpmhdgegfgocmocch`). You need it in the next step.
+**Step 1 — Load the extension**
+1. Open `chrome://extensions`, toggle **Developer mode** ON (top-right corner).
+2. Click **Load unpacked** → select the `extension/` folder **inside this repo**
+   (not the repo root).
+3. The extension card now shows an **ID** — 32 lowercase letters like
+   `aefnabhhpdkafjeemafmbpjichpkinlh`. Click "Details" if you can't see it.
+   **Copy it.**
 
-### 2. Register the native messaging host
+**Step 2 — Register the native host (with the ID from step 1)**
 
-From a PowerShell in the repo root:
+Open PowerShell and run — replacing `<EXT_ID>` with the ID you just copied:
 
 ```powershell
+cd /d L:\yt-dl_chrome          # or wherever you cloned this
 powershell -ExecutionPolicy Bypass -File install\install.ps1 -ExtensionId <EXT_ID>
 ```
 
-This:
-- writes the absolute path of `host\host_entry.cmd` into
-  `install\host_manifest.json` (the `path` field),
-- sets `allowed_origins` to `chrome-extension://<EXT_ID>/`,
-- registers the manifest at
-  `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.ytdlp.downloader`.
+Don't omit `-ExtensionId` — without it `allowed_origins` stays a placeholder
+and Chrome rejects every connection with **"Access to the specified native
+messaging host is forbidden."** It prints the origin it registered; check it.
 
-Without `-ExtensionId`, edit `install\host_manifest.json` yourself and
-replace `REPLACE_WITH_EXTENSION_ID` before restarting Chrome.
+**Step 3 — Fully quit Chrome (not just close the window)**
 
-### 3. Restart Chrome
+Menu ⋮ → **Exit**, or in a terminal: `taskkill /IM chrome.exe /F`.
+Closing windows is NOT enough — Chrome keeps running in the background and
+will not pick up the new registration.
 
-Restart Chrome completely (all windows). On startup the background worker
-asks the host to `check_update`: it queries
-`https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest`, compares
-`tag_name` against `tools\yt-dlp.exe --version` (missing binary counts as
-`0.0.0`), and downloads the release's `yt-dlp.exe` asset into `tools\`
-when outdated. You can also force it any time from a terminal:
+**Step 4 — Open Chrome and test**
+
+Open a `youtube.com/watch?v=...` page, click the extension icon, pick a
+quality, hit **Download**. Files land in your **Downloads** folder.
+On startup the extension also auto-checks GitHub for a newer
+`yt-dlp.exe` and downloads it into `tools\` when outdated (first run
+downloads it if missing). Force a check any time:
 
 ```powershell
-python -c "import sys; sys.path.insert(0,'host'); import host, json; print(host.check_update())"
+python -c "import sys; sys.path.insert(0,'host'); import host; print(host.check_update())"
 ```
-
-## Use
-
-Open any `youtube.com/watch?v=...` page, click the extension icon, pick a
-quality (**Best**, **1080p**, **720p**, **Audio only (m4a)**) and hit
-**Download**. Progress streams live into the bar; files land in your
-Windows **Downloads** folder (resolved via the shell, so a redirected or
-OneDrive-mapped Downloads folder is honored).
 
 ## Tests
 
@@ -91,6 +88,11 @@ per quality, and the whole `check_update` flow with injected fakes.
 
 ## Troubleshooting
 
+- **"Access to the specified native messaging host is forbidden"** — you
+  ran `install.ps1` without `-ExtensionId` (or with the wrong ID). Re-run:
+  `powershell -ExecutionPolicy Bypass -File install\install.ps1 -ExtensionId <ID>`
+  where `<ID>` is on the card at `chrome://extensions`, then fully quit
+  Chrome (⋮ → Exit) and reopen.
 - **"Native host has exited" / host error in popup** — the registry entry
   or `allowed_origins` is wrong. Check:
   `reg query HKCU\Software\Google\Chrome\NativeMessagingHosts\com.ytdlp.downloader`
