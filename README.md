@@ -1,5 +1,7 @@
 # yt-dlp Downloader — Chrome extension
 
+[![tests](https://github.com/marduk191/yt-dl-chrome/actions/workflows/tests.yml/badge.svg)](https://github.com/marduk191/yt-dl-chrome/actions/workflows/tests.yml)
+
 Download YouTube videos from any watch page using the
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) Windows binary. A Chrome MV3
 extension talks to a Python **native messaging host**, which shells out to
