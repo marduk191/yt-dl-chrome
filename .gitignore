@@ -1,7 +1,24 @@
-tools/
+# yt-dlp binary: auto-downloaded into tools/ by the update checker
+/tools/
 *.exe
+
+# Python
 __pycache__/
 *.pyc
 .pytest_cache/
+.venv/
+venv/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Build output
 build/
 dist/
+
+# Local agent/workspace notes (kept on disk, not published)
+/AGENTS.md
+/IDEA.md

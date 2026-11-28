@@ -47,7 +47,7 @@ Chrome popup ──connectNative──▶ host/host_entry.cmd ─▶ host/host.p
 Open PowerShell and run:
 
 ```powershell
-cd /d L:\yt-dl_chrome          # or wherever you cloned this
+cd /d <path to this repo>       # e.g. cd /d C:\path\to\yt-dl-chrome
 powershell -ExecutionPolicy Bypass -File install\install.ps1
 ```
 

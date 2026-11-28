@@ -1,9 +1,9 @@
 {
     "name":  "com.ytdlp.downloader",
     "description":  "yt-dlp Downloader native messaging host (runs yt-dlp.exe)",
-    "path":  "L:\\yt-dl_chrome\\host\\host_entry.cmd",
+    "path":  "RUN_INSTALL_PS1_TO_FILL_THIS_IN",
     "type":  "stdio",
     "allowed_origins":  [
-                            "chrome-extension://aefnabhhpdkafjeemafmbpjichpkinlh/"
+                            "chrome-extension://REPLACE_WITH_EXTENSION_ID/"
                         ]
 }
