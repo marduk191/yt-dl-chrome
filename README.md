@@ -7,8 +7,24 @@ extension talks to a Python **native messaging host**, which shells out to
 GitHub for yt-dlp updates** on browser startup and before installs, and
 self-updates the binary.
 
+## Features
+
+- **Real format list** — the popup asks yt-dlp what the video actually has and
+  lists those exact resolutions (1080p, 720p, 480p, …) plus *Best available*
+  and *Audio only (m4a)*
+- **Self-updating binary** — on browser startup and before each download the
+  host checks `api.github.com/repos/yt-dlp/yt-dlp/releases/latest`, compares it
+  against the local `yt-dlp.exe` and downloads the newer Windows x64 binary
+  into `tools\` (a failed update never destroys the working one)
+- **Live progress** — download percentage and status stream from `yt-dlp` into
+  the popup; the download keeps running if you close the popup
+- **Downloads folder** — files land in your real Windows Downloads folder
+  (redirected/OneDrive locations are honored)
+- **One-command install** — `install\install.ps1` writes the host manifest,
+  auto-detects your extension ID from Chrome and registers it under `HKCU`
+
 ```
-Chrome popup ──connectNative──▶ host/host_entry.cmd ─▶ host/host.py
+Chrome popup ──connectNative──▶ host/host_entry.cmd ──▶ host/host.py
                                                         │ spawns
                                                         ▼
                                              tools\yt-dlp.exe ──▶ Downloads folder
@@ -20,7 +36,7 @@ Chrome popup ──connectNative──▶ host/host_entry.cmd ─▶ host/host.p
 |---|---|
 | `extension/` | MV3 extension (manifest, background worker, popup) |
 | `host/` | Python native messaging host (`host.py` logic, `host_entry.py` entry, `host_entry.cmd` wrapper Chrome execs) |
-| `install/` | `host_manifest.json` + `install.ps1` (registry registration) |
+| `install/` | `host_manifest.example.json` (template, tracked) + `install.ps1` (writes the machine-specific `host_manifest.json` and registers it) |
 | `tests/` | pytest suite for the host logic |
 | `tools/` | `yt-dlp.exe` lives here (gitignored; auto-downloaded) |
 
@@ -79,14 +95,30 @@ python -c "import sys; sys.path.insert(0,'host'); import host; print(host.check_
 
 ## Tests
 
-```
+```powershell
+python -m pip install -r requirements-dev.txt
 python -m pytest tests -q
 ```
 
 Covers version comparison (incl. `1.2.3` vs `1.2.10` and missing binary),
 GitHub releases JSON parsing (picking the `yt-dlp.exe` asset), native
 messaging frame encode/decode round-trips, download command construction
-per quality, and the whole `check_update` flow with injected fakes.
+per quality, the real-format summary the popup renders, and the whole
+`check_update` flow with injected fakes. The host itself is stdlib-only —
+pytest is the only dependency.
+
+## Development
+
+```powershell
+python -m pytest tests -q                 # 50 tests
+python -c "import sys; sys.path.insert(0,'host'); import host; print(host.check_update())"
+```
+
+The host is one importable module (`host/host.py`) with no import-time side
+effects, so every part of it is unit-testable. `install\install.ps1` writes
+`install\host_manifest.json` from `install\host_manifest.example.json` — the
+generated file is machine-specific (absolute paths + your extension ID) and
+is gitignored, so never commit it.
 
 ## Troubleshooting
 

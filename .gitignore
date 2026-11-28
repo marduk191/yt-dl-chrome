@@ -22,3 +22,6 @@ dist/
 # Local agent/workspace notes (kept on disk, not published)
 /AGENTS.md
 /IDEA.md
+
+# Machine-specific native messaging manifest (written by install/install.ps1)
+/install/host_manifest.json

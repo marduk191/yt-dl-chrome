@@ -177,6 +177,8 @@ class TestDownloadArgs:
         a = host.build_download_args("http://x/v", "best")
         assert self._find(a, "-P") == str(tmp_path / "Downloads")
 
+    @pytest.mark.skipif(os.name != "nt",
+                        reason="Windows-only: simulates the User Shell Folders registry")
     def test_default_outdir_uses_registry_downloads(self, monkeypatch, tmp_path):
         # Simulates a redirected/OneDrive Downloads folder via User Shell Folders.
         fake_reg = types.ModuleType("winreg")
@@ -304,6 +306,8 @@ class TestDispatch:
 
 
 # ------------------------------------------------- end-to-end framing (subprocess)
+@pytest.mark.skipif(os.name != "nt",
+                    reason="Windows-only: the host entry is a .cmd wrapper")
 class TestSubprocessFraming:
     """Chrome-style round-trip through the real host_entry.cmd wrapper."""
 

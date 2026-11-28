@@ -26,9 +26,20 @@ $installDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $rootDir    = Split-Path -Parent $installDir
 $hostCmd    = Join-Path $rootDir "host\host_entry.cmd"
 $manifest   = Join-Path $installDir "host_manifest.json"
+$template   = Join-Path $installDir "host_manifest.example.json"
 
 if (-not (Test-Path $hostCmd)) {
     throw "Host wrapper not found: $hostCmd"
+}
+
+# The manifest is machine-specific (absolute host path + extension ID), so the
+# repo ships a template and this script writes the real one next to it.
+if (-not (Test-Path $manifest)) {
+    if (-not (Test-Path $template)) {
+        throw "Manifest template not found: $template"
+    }
+    Copy-Item $template $manifest
+    Write-Host "Created $manifest from the template."
 }
 
 # Auto-detect the extension ID: Chrome records unpacked extensions (absolute
