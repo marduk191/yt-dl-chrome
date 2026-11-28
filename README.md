@@ -39,23 +39,22 @@ Chrome popup ──connectNative──▶ host/host_entry.cmd ─▶ host/host.p
 **Step 1 — Load the extension**
 1. Open `chrome://extensions`, toggle **Developer mode** ON (top-right corner).
 2. Click **Load unpacked** → select the `extension/` folder **inside this repo**
-   (not the repo root).
-3. The extension card now shows an **ID** — 32 lowercase letters like
-   `aefnabhhpdkafjeemafmbpjichpkinlh`. Click "Details" if you can't see it.
-   **Copy it.**
+   (not the repo root). Done — the next step finds it automatically.
+   (The extension ID, if you ever need it, is on that card's **Details** page.)
 
-**Step 2 — Register the native host (with the ID from step 1)**
+**Step 2 — Register the native host**
 
-Open PowerShell and run — replacing `<EXT_ID>` with the ID you just copied:
+Open PowerShell and run:
 
 ```powershell
 cd /d L:\yt-dl_chrome          # or wherever you cloned this
-powershell -ExecutionPolicy Bypass -File install\install.ps1 -ExtensionId <EXT_ID>
+powershell -ExecutionPolicy Bypass -File install\install.ps1
 ```
 
-Don't omit `-ExtensionId` — without it `allowed_origins` stays a placeholder
-and Chrome rejects every connection with **"Access to the specified native
-messaging host is forbidden."** It prints the origin it registered; check it.
+The script **auto-detects your extension ID** from Chrome's profile and
+prints it. If it warns it found none, you skipped step 1 — load the
+extension first, then re-run. (Manual override: `-ExtensionId <ID>`.)
+It prints the origin it registered; check it.
 
 **Step 3 — Fully quit Chrome (not just close the window)**
 
@@ -88,11 +87,10 @@ per quality, and the whole `check_update` flow with injected fakes.
 
 ## Troubleshooting
 
-- **"Access to the specified native messaging host is forbidden"** — you
-  ran `install.ps1` without `-ExtensionId` (or with the wrong ID). Re-run:
-  `powershell -ExecutionPolicy Bypass -File install\install.ps1 -ExtensionId <ID>`
-  where `<ID>` is on the card at `chrome://extensions`, then fully quit
-  Chrome (⋮ → Exit) and reopen.
+- **"Access to the specified native messaging host is forbidden"** — the
+  registered `allowed_origins` doesn't match your extension ID. Re-run
+  `powershell -ExecutionPolicy Bypass -File install\install.ps1` (it
+  auto-detects the ID), then fully quit Chrome (⋮ → Exit) and reopen.
 - **"Native host has exited" / host error in popup** — the registry entry
   or `allowed_origins` is wrong. Check:
   `reg query HKCU\Software\Google\Chrome\NativeMessagingHosts\com.ytdlp.downloader`

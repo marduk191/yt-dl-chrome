@@ -1,18 +1,20 @@
 # install.ps1 - register the yt-dlp Downloader native messaging host.
 #
-# Usage (PowerShell, from the repo root or anywhere):
-#   powershell -ExecutionPolicy Bypass -File install\install.ps1 [-ExtensionId abcdefghijklmnopqrstuvwxyzabcdefg]
+# Usage (PowerShell, from anywhere):
+#   powershell -ExecutionPolicy Bypass -File install\install.ps1 [-ExtensionId abcdefg...]
 #
 # What it does:
 #   1. Computes absolute paths from this script's location.
-#   2. Fills install\host_manifest.json with the absolute path of
-#      host\host_entry.cmd (and the extension id, if given).
-#   3. Registers the manifest under
+#   2. Finds the extension ID automatically from Chrome's profile
+#      (Preferences / Secure Preferences), unless -ExtensionId is given.
+#   3. Fills install\host_manifest.json with the absolute path of
+#      host\host_entry.cmd and the extension ID.
+#   4. Registers the manifest under
 #      HKCU\Software\Google\Chrome\NativeMessagingHosts\com.ytdlp.downloader
 #
-# -ExtensionId is optional but recommended: without it the manifest keeps
-# the REPLACE_WITH_EXTENSION_ID placeholder and Chrome will refuse the
-# connection until you fill it in (see README).
+# If no ID is found, load the extension first (chrome://extensions ->
+# Developer mode -> Load unpacked -> extension/) and re-run, or pass
+# -ExtensionId (shown on the extension's Details page).
 
 param(
     [string]$ExtensionId = ""
@@ -27,6 +29,47 @@ $manifest   = Join-Path $installDir "host_manifest.json"
 
 if (-not (Test-Path $hostCmd)) {
     throw "Host wrapper not found: $hostCmd"
+}
+
+# Auto-detect the extension ID: Chrome records unpacked extensions (absolute
+# path + ID) in each profile's Preferences / Secure Preferences JSON.
+function Find-ExtensionIds {
+    $extDir = (Get-Item (Join-Path $rootDir "extension")).FullName.TrimEnd('\')
+    $base = Join-Path $env:LOCALAPPDATA "Google\Chrome\User Data"
+    if (-not (Test-Path $base)) { return @() }
+    $found = New-Object System.Collections.Generic.HashSet[string]
+    Get-ChildItem $base -Directory | ForEach-Object {
+        foreach ($f in @("Secure Preferences", "Preferences")) {
+            $p = Join-Path $_.FullName $f
+            if (-not (Test-Path $p)) { continue }
+            try { $d = Get-Content -Raw -Encoding UTF8 $p | ConvertFrom-Json } catch { continue }
+            $settings = $d.extensions.settings
+            if (-not $settings) { continue }
+            foreach ($prop in $settings.PSObject.Properties) {
+                $pth = $prop.Value.path
+                if (-not $pth) { continue }
+                $norm = ($pth -replace '/', '\').TrimEnd('\')
+                if ($norm -ieq $extDir) { [void]$found.Add($prop.Name) }
+            }
+        }
+    }
+    return @($found)
+}
+
+if ($ExtensionId -eq "") {
+    # @( ) wrapper: PowerShell unwraps a 1-element array return to a scalar,
+    # and $string[0] is then the first CHARACTER of the ID.
+    $found = @(Find-ExtensionIds)
+    if ($found.Count -eq 1) {
+        $ExtensionId = $found[0]
+        Write-Host "Auto-detected extension ID from Chrome: $ExtensionId"
+    } elseif ($found.Count -gt 1) {
+        throw ("Multiple extension IDs point at this folder: {0}. Re-run with -ExtensionId <one of them>." -f ($found -join ", "))
+    } else {
+        Write-Warning ("Extension ID not found in Chrome's profile. Load the extension first " +
+            "(chrome://extensions -> Developer mode -> Load unpacked -> {0}\extension), " +
+            "then re-run, or pass -ExtensionId (shown on the extension's Details page)." -f $rootDir)
+    }
 }
 
 # 1+2. Fill absolute host path (and extension id) into the manifest JSON.
