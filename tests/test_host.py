@@ -6,6 +6,7 @@ check_update flow with injected fakes.
 """
 import io
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -40,17 +41,10 @@ class TestVersionCompare:
         assert host.get_local_version(tmp_path / "nope.exe") == "0.0.0"
 
     def test_local_version_reads_exe_stdout(self, tmp_path):
-        # A tiny stand-in "binary" that prints a version, via python itself.
-        import subprocess, sys
-        script = tmp_path / "fake.py"
-        script.write_text("print('99.88.77')")
-        bat = tmp_path / "yt-dlp.exe"  # name irrelevant, existence + exec matter
-        bat.write_text("")  # exists check passes; we invoke python on script
-        # get_local_version runs [exe, '--version']; use a real cmd shim instead:
-        shim = tmp_path / "shim.exe"
-        # On any platform, run python as the "binary" through a wrapper call:
-        out = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
-        assert out.stdout.strip() == "99.88.77"
+        # Runs the REAL function against a real executable: python's --version.
+        out = host.get_local_version(sys.executable)
+        assert out.startswith("Python"), out
+        assert host.parse_version(out) >= (3, 0)
 
 
 # ---------------------------------------------------------------- framing
@@ -310,7 +304,6 @@ class TestDispatch:
 
 
 # ------------------------------------------------- end-to-end framing (subprocess)
-
 class TestSubprocessFraming:
     """Chrome-style round-trip through the real host_entry.cmd wrapper."""
 
@@ -349,3 +342,134 @@ class TestSubprocessFraming:
                 assert proc.wait(timeout=15) == 0
             finally:
                 proc.kill()
+
+
+# ------------------------------------------------- regression tests (audit round 1)
+
+class TestUpdateSafety:
+    """Every bug found in the audit gets a test that feeds the FAILURE case."""
+
+    def test_failed_replace_restores_working_binary(self, tmp_path, monkeypatch):
+        # Bug: replace_binary deleted the old binary even when the final move
+        # failed, leaving the user with NO yt-dlp.exe at all.
+        target = tmp_path / "yt-dlp.exe"
+        target.write_text("old working binary")
+        new = tmp_path / "yt-dlp.exe.new"
+        new.write_text("new binary")
+
+        def boom(src, dst):
+            raise OSError(5, "Access is denied", str(dst))
+
+        monkeypatch.setattr(host.os, "replace", boom)
+        with pytest.raises(OSError):
+            host.replace_binary(new, target)
+        assert target.exists(), "working binary was destroyed by a failed update"
+        assert target.read_text() == "old working binary"
+
+    def test_failed_download_leaves_no_partial_binary(self, tmp_path):
+        # Bug: a half-downloaded yt-dlp.exe.new was left in tools/ forever.
+        exe = tmp_path / "yt-dlp.exe"
+
+        def flaky(url, dest):
+            Path(dest).write_bytes(bytes(3 * 1024 * 1024))
+            raise RuntimeError("connection reset")
+
+        res = host.check_update(exe_path=exe, fetch=lambda: RELEASE_FIXTURE,
+                                downloader=flaky)
+        assert res["updated"] is False and "connection reset" in res["error"]
+        leftovers = [p.name for p in tmp_path.iterdir() if ".new" in p.name]
+        assert leftovers == [], f"partial download left behind: {leftovers}"
+
+    def test_temp_name_is_unique_per_process(self, tmp_path):
+        # Bug: startup check and download-time check (two host processes) shared
+        # one yt-dlp.exe.new and could corrupt each other's download.
+        exe = tmp_path / "yt-dlp.exe"
+        seen = []
+
+        def downloader(url, dest):
+            seen.append(Path(dest).name)
+
+        host.check_update(exe_path=exe, fetch=lambda: RELEASE_FIXTURE,
+                          downloader=downloader)
+        assert seen and str(os.getpid()) in seen[0]
+        assert ".new." in seen[0]
+
+    def test_successful_update_still_works(self, tmp_path):
+        exe = tmp_path / "yt-dlp.exe"
+
+        def downloader(url, dest):
+            Path(dest).write_bytes(bytes(11 * 1024 * 1024))
+
+        res = host.check_update(exe_path=exe, fetch=lambda: RELEASE_FIXTURE,
+                                downloader=downloader)
+        assert res["updated"] is True
+        assert exe.exists() and exe.stat().st_size == 11 * 1024 * 1024
+        assert [p.name for p in tmp_path.iterdir() if ".new" in p.name] == []
+
+
+class TestDownloadErrorReporting:
+    def test_error_text_is_surfaced(self, monkeypatch):
+        # Bug: a failed download reported only "failed (exit 1)" - the user
+        # never saw WHY (e.g. "Video unavailable").
+        class FakeProc:
+            def __init__(self, lines, rc):
+                self.stdout = io.StringIO("".join(l + "\n" for l in lines))
+                self._rc = rc
+
+            def wait(self):
+                return self._rc
+
+        lines = [
+            "[youtube] Extracting URL: https://youtu.be/x",
+            "ERROR: [youtube] x: Video unavailable",
+        ]
+        monkeypatch.setattr(host.subprocess, "Popen",
+                            lambda *a, **k: FakeProc(lines, 1))
+        sent = []
+        rc = host.run_download("https://youtu.be/x", "best", sent.append,
+                               exe_path="yt-dlp.exe", outdir="/tmp/audit-out")
+        done = [m for m in sent if m.get("type") == "done"][0]
+        assert rc == 1
+        assert "Video unavailable" in done["status"]
+        assert done["error"] == "[youtube] x: Video unavailable"
+
+
+class TestFramingEdgeCases:
+    def test_message_split_across_reads(self):
+        # Chrome can deliver a frame in several pipe reads.
+        data = host.encode_message({"action": "version", "pad": "x" * 100})
+
+        class Chunked:
+            def __init__(self, data, size):
+                self.data = data
+                self.size = size
+                self.pos = 0
+
+            def read(self, n):
+                chunk = self.data[self.pos:self.pos + min(self.size, n)]
+                self.pos += len(chunk)
+                return chunk
+
+        assert host.read_message(Chunked(data, 3))["action"] == "version"
+
+    def test_oversized_length_prefix_rejected(self):
+        header = struct.pack("<I", host.MAX_MESSAGE_BYTES + 1)
+        with pytest.raises(ValueError):
+            host.read_message(io.BytesIO(header))
+
+
+class TestSink:
+    def test_sink_survives_closed_port(self):
+        # Closing the popup must not kill the download: the sink stops
+        # sending but the child keeps running.
+        class DeadStream:
+            def write(self, data):
+                raise OSError(22, "Invalid argument")
+
+            def flush(self):
+                raise OSError(22, "Invalid argument")
+
+        sink = host._Sink(DeadStream())
+        sink({"type": "progress", "percent": 1})   # must not raise
+        assert sink.connected is False
+        sink({"type": "done", "returncode": 0})     # no-op, still must not raise

@@ -86,12 +86,13 @@ _DIGITS = re.compile(r"\d+")
 def parse_version(text: str) -> tuple:
     """Parse a dotted version string into a comparable tuple of ints.
 
-    Tolerates a leading 'v', trailing junk (e.g. '2026.01.01.1.dev'), and
-    short versions (padded with zeros). Non-numeric components -> 0.
+    Tolerates a leading 'v', a non-numeric prefix ('Python 3.14.9' -> 3.14.9),
+    trailing junk (e.g. '2026.01.01.1.dev'), and short versions (padded with
+    zeros). Components without digits -> 0.
     """
     parts = []
     for comp in str(text or "").strip().lstrip("vV").split("."):
-        m = _DIGITS.match(comp.strip())
+        m = _DIGITS.search(comp.strip())
         parts.append(int(m.group()) if m else 0)
     if not parts or parts == [0] and not str(text or "").strip("0."):
         parts = [0, 0, 0]
@@ -205,6 +206,8 @@ def replace_binary(new_path, target=YTDLP_PATH) -> None:
     """Atomically-ish replace `target` with `new_path` (Windows-safe).
 
     Renames the old binary to *.old, moves the new one in, deletes *.old.
+    If the final move fails the old binary is RESTORED - a failed update must
+    never leave the user with no yt-dlp.exe at all.
     """
     new_path, target = Path(new_path), Path(target)
     if target.exists():
@@ -216,11 +219,20 @@ def replace_binary(new_path, target=YTDLP_PATH) -> None:
         os.rename(target, old)
         try:
             os.replace(new_path, target)
-        finally:
+        except OSError:
+            # Put the working binary back before giving up.
             try:
-                os.remove(old)
+                os.replace(old, target)
             except OSError:
-                pass  # still in use by a running process; harmless
+                try:
+                    os.rename(old, target)
+                except OSError:
+                    pass
+            raise
+        try:
+            os.remove(old)
+        except OSError:
+            pass  # still in use by a running process; harmless
     else:
         os.replace(new_path, target)
 
@@ -243,17 +255,26 @@ def check_update(exe_path=YTDLP_PATH, fetch=None, downloader=None) -> dict:
             result["error"] = f"'{ASSET_NAME}' asset not found in latest release"
             return result
         exe = Path(exe_path)
-        tmp = exe.with_name(exe.name + ".new")
-        (downloader if downloader is not None else download_file)(release["url"], tmp)
-        if not tmp.exists() or tmp.stat().st_size <= MIN_BINARY_BYTES:
-            result["error"] = "downloaded binary missing or smaller than 10 MB"
+        # Unique per process: the startup worker and a download-time check can
+        # run at the same time in two host processes - a shared temp name would
+        # let them corrupt each other's download.
+        tmp = exe.with_name(f"{exe.name}.new.{os.getpid()}")
+        try:
+            (downloader if downloader is not None else download_file)(release["url"], tmp)
+            if not tmp.exists() or tmp.stat().st_size <= MIN_BINARY_BYTES:
+                result["error"] = "downloaded binary missing or smaller than 10 MB"
+                return result
+            replace_binary(tmp, exe)
+            result["updated"] = True
+        except Exception as exc:  # never crash the host over a failed update
+            result["error"] = str(exc)
+        finally:
+            # Never leave a half-downloaded binary lying around.
             try:
-                tmp.unlink()
+                if tmp.exists():
+                    tmp.unlink()
             except OSError:
                 pass
-            return result
-        replace_binary(tmp, exe)
-        result["updated"] = True
     except Exception as exc:  # never crash the host over a failed update
         result["error"] = str(exc)
     return result
@@ -289,6 +310,7 @@ DEST_RE = re.compile(r"\[(?:download|ExtractAudio)\] Destination: (.+)")
 DONE_RE = re.compile(r"\[download\] (.+?) has already been downloaded")
 MERGE_RE = re.compile(r'\[Merger\] Merging formats into "(.+)"')
 WORK_RE = re.compile(r"\[(Merger|ExtractAudio|ffmpeg|Fixup)\]", re.IGNORECASE)
+ERROR_RE = re.compile(r"^ERROR:\s*(.+)$")
 
 
 def run_download(url: str, quality: str, send, exe_path=YTDLP_PATH,
@@ -303,10 +325,13 @@ def run_download(url: str, quality: str, send, exe_path=YTDLP_PATH,
     )
     percent = 0.0
     dest = None
+    last_error = None
+    last_line = None
     for line in (proc.stdout or []):
         line = line.rstrip("\r\n")
         if not line:
             continue
+        last_line = line
         m = PERCENT_RE.search(line)
         if m:
             percent = float(m.group(1))
@@ -316,9 +341,17 @@ def run_download(url: str, quality: str, send, exe_path=YTDLP_PATH,
         d = MERGE_RE.search(line) or DEST_RE.search(line) or DONE_RE.search(line)
         if d:
             dest = d.group(1).strip()
+        em = ERROR_RE.match(line.strip())
+        if em:
+            last_error = em.group(1).strip()
     rc = proc.wait()
+    if rc == 0:
+        status = "complete"
+    else:
+        detail = last_error or last_line or "no error output"
+        status = f"failed (exit {rc}): {detail}"
     send({"type": "done", "returncode": rc, "output": dest,
-          "status": "complete" if rc == 0 else f"failed (exit {rc})"})
+          "status": status, "error": last_error})
     return rc
 
 
@@ -365,6 +398,28 @@ def handle_message(msg: dict) -> dict:
     return {"type": "error", "error": f"unknown action: {action!r}"}
 
 
+class _Sink:
+    """Writes framed messages to the extension, tolerating a closed port.
+
+    Closing the popup tears the port down while yt-dlp is still running. The
+    child MUST keep having its stdout drained (otherwise it dies on a broken
+    pipe and the download is lost), so after the first write failure we stop
+    sending but keep reading the child until it finishes.
+    """
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.connected = True
+
+    def __call__(self, obj):
+        if not self.connected:
+            return
+        try:
+            write_message(self.stream, obj)
+        except OSError:
+            self.connected = False
+
+
 def main(stdin=None, stdout=None) -> int:
     stdin = stdin if stdin is not None else sys.stdin.buffer
     stdout = stdout if stdout is not None else sys.stdout.buffer
@@ -375,18 +430,14 @@ def main(stdin=None, stdout=None) -> int:
             return 1
         if msg is None:
             return 0  # Chrome closed the pipe
+        sink = _Sink(stdout)
         try:
             if msg.get("action") == "download":
-                def send(obj):
-                    write_message(stdout, obj)
-                run_download(msg["url"], msg.get("quality", "best"), send)
+                run_download(msg["url"], msg.get("quality", "best"), sink)
             else:
-                write_message(stdout, handle_message(msg))
+                sink(handle_message(msg))
         except Exception as exc:
-            try:
-                write_message(stdout, {"type": "error", "error": str(exc)})
-            except OSError:
-                return 1
+            sink({"type": "error", "error": str(exc)})
 
 
 if __name__ == "__main__":
