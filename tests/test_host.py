@@ -4,6 +4,7 @@ Covers: version comparison, GitHub release parsing, native messaging
 framing round-trip, download command construction per quality, and the
 check_update flow with injected fakes.
 """
+import inspect
 import io
 import json
 import os
@@ -409,6 +410,167 @@ class TestUpdateSafety:
         assert res["updated"] is True
         assert exe.exists() and exe.stat().st_size == 11 * 1024 * 1024
         assert [p.name for p in tmp_path.iterdir() if ".new" in p.name] == []
+
+
+class TestPerDownloadUpdateCheck:
+    """main()'s download path runs check_update() FIRST (AGENTS.md spec):
+    short timeout, and a failed check never blocks the download."""
+
+    DOWNLOAD_MSG = {"action": "download", "url": "https://youtu.be/x",
+                    "quality": "720p"}
+
+    def _run_main(self, msg=None):
+        stdin = io.BytesIO(host.encode_message(msg or self.DOWNLOAD_MSG))
+        stdout = io.BytesIO()
+        rc = host.main(stdin, stdout)
+        stdout.seek(0)
+        return rc, stdout
+
+    def test_update_check_runs_before_download_with_short_timeout(self, monkeypatch):
+        events = []
+
+        def fake_check(*args, **kwargs):
+            events.append(("check", kwargs))
+            return {"updated": False, "from": "1.0", "to": "1.0", "error": None}
+
+        def fake_download(url, quality, send, **kwargs):
+            events.append(("download", url, quality))
+            send({"type": "done", "returncode": 0})
+            return 0
+
+        monkeypatch.setattr(host, "check_update", fake_check)
+        monkeypatch.setattr(host, "run_download", fake_download)
+        rc, stdout = self._run_main()
+        assert rc == 0
+        assert [e[0] for e in events] == ["check", "download"]
+        # The download-time check uses the SHORT timeout ...
+        assert events[0][1] == {"timeout": host.DOWNLOAD_UPDATE_TIMEOUT}
+        assert host.DOWNLOAD_UPDATE_TIMEOUT <= 10, "download check must stay short"
+        # ... and the video download still runs with the right args.
+        assert events[1][1:] == ("https://youtu.be/x", "720p")
+        assert host.read_message(stdout) == {"type": "done", "returncode": 0}
+
+    def test_check_update_exception_never_blocks_download(self, monkeypatch):
+        # Belt-and-braces: even if check_update itself raises, main() must
+        # still run the download.
+        def boom(*args, **kwargs):
+            raise RuntimeError("GitHub exploded")
+
+        downloaded = []
+
+        def fake_download(url, quality, send, **kwargs):
+            downloaded.append(url)
+            send({"type": "done", "returncode": 0})
+            return 0
+
+        monkeypatch.setattr(host, "check_update", boom)
+        monkeypatch.setattr(host, "run_download", fake_download)
+        rc, stdout = self._run_main()
+        assert rc == 0
+        assert downloaded == ["https://youtu.be/x"]
+        assert host.read_message(stdout)["type"] == "done"
+
+    def test_real_check_update_network_failure_still_downloads(self, monkeypatch):
+        # Real check_update + dead network: the error is swallowed into the
+        # result dict and the download proceeds.
+        def dead_fetch(url=host.GITHUB_LATEST_URL, timeout=None):
+            raise OSError("The operation timed out")
+
+        monkeypatch.setattr(host, "fetch_latest_release", dead_fetch)
+        downloaded = []
+
+        def fake_download(url, quality, send, **kwargs):
+            downloaded.append(url)
+            send({"type": "done", "returncode": 0})
+            return 0
+
+        monkeypatch.setattr(host, "run_download", fake_download)
+        rc, stdout = self._run_main()
+        assert rc == 0
+        assert downloaded == ["https://youtu.be/x"]
+        assert host.read_message(stdout)["type"] == "done"
+
+    def test_download_path_real_check_updates_binary_then_downloads(self, tmp_path, monkeypatch):
+        # Integration: real check_update against a fake GitHub. The new
+        # binary must be in place BEFORE run_download spawns it. Note:
+        # check_update's default exe_path is bound at def time, so we wrap
+        # the function to redirect at a tmp exe - monkeypatching
+        # host.YTDLP_PATH alone would NOT change the default.
+        tmp_exe = tmp_path / "yt-dlp.exe"
+        monkeypatch.setattr(host, "get_local_version", lambda p=None: "2025.01.01")
+        monkeypatch.setattr(host, "fetch_latest_release",
+                            lambda url=host.GITHUB_LATEST_URL, timeout=None: RELEASE_FIXTURE)
+        binary_urls = []
+
+        def fake_download_file(url, dest):
+            binary_urls.append(url)
+            Path(dest).write_bytes(bytes(11 * 1024 * 1024))
+
+        monkeypatch.setattr(host, "download_file", fake_download_file)
+        events = []
+        real_check_update = host.check_update
+
+        def spy(exe_path=host.YTDLP_PATH, **kwargs):
+            events.append(("check", kwargs))
+            return real_check_update(exe_path=tmp_exe, **kwargs)
+
+        monkeypatch.setattr(host, "check_update", spy)
+
+        def fake_run(url, quality, send, **kwargs):
+            events.append(("download", url))
+            send({"type": "done", "returncode": 0})
+            return 0
+
+        monkeypatch.setattr(host, "run_download", fake_run)
+        rc, stdout = self._run_main()
+        assert rc == 0
+        assert [e[0] for e in events] == ["check", "download"]
+        assert events[0][1] == {"timeout": host.DOWNLOAD_UPDATE_TIMEOUT}
+        assert binary_urls == ["https://example/yt-dlp.exe"]
+        assert tmp_exe.exists(), "new binary must be in place before download"
+        leftover = [p.name for p in tmp_path.iterdir() if ".new" in p.name]
+        assert leftover == [], f"temp download left behind: {leftover}"
+        assert host.read_message(stdout)["type"] == "done"
+
+    def test_startup_action_keeps_patient_default_timeout(self, monkeypatch):
+        # The explicit "check_update" action (startup worker) must NOT get
+        # the short download timeout - it is fire-and-forget, so patient.
+        seen = {}
+
+        def fake_fetch(url=host.GITHUB_LATEST_URL, timeout=None):
+            seen["timeout"] = timeout
+            return RELEASE_FIXTURE
+
+        monkeypatch.setattr(host, "fetch_latest_release", fake_fetch)
+        monkeypatch.setattr(host, "get_local_version", lambda p=None: "2026.11.20")
+        res = host.handle_message({"action": "check_update"})
+        assert res["type"] == "update" and res["updated"] is False
+        default_timeout = inspect.signature(host.check_update).parameters["timeout"].default
+        assert seen["timeout"] == default_timeout
+        assert default_timeout > host.DOWNLOAD_UPDATE_TIMEOUT
+
+    def test_replace_binary_tolerates_concurrent_updater(self, tmp_path, monkeypatch):
+        # Race: the startup check (a DIFFERENT host process) renames the
+        # binary away between our exists() probe and our rename. That must
+        # not fail the update - place the new binary directly instead.
+        target = tmp_path / "yt-dlp.exe"
+        target.write_text("old")
+        new = tmp_path / "yt-dlp.exe.new"
+        new.write_text("new")
+        calls = {"n": 0}
+        real_rename = os.rename
+
+        def flaky_rename(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise FileNotFoundError(2, "The system cannot find the file specified.",
+                                        str(src))
+            real_rename(src, dst)
+
+        monkeypatch.setattr(host.os, "rename", flaky_rename)
+        host.replace_binary(new, target)
+        assert target.read_text() == "new"
+        assert not new.exists()
 
 
 class TestDownloadErrorReporting:

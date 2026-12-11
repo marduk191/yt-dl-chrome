@@ -6,7 +6,7 @@ Download YouTube videos from any watch page using the
 [yt-dlp](https://github.com/yt-dlp/yt-dlp) Windows binary. A Chrome MV3
 extension talks to a Python **native messaging host**, which shells out to
 `tools\yt-dlp.exe` and streams progress back live. The host **checks
-GitHub for yt-dlp updates** on browser startup and before installs, and
+GitHub for yt-dlp updates** on browser startup and before each download, and
 self-updates the binary.
 
 ## Features

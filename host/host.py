@@ -6,6 +6,8 @@ length prefix + UTF-8 JSON payload) and the host actions:
   * check_update -- headline feature: query the GitHub releases API for
     the latest yt-dlp release and self-update tools/yt-dlp.exe.
   * download     -- run yt-dlp.exe on a URL, streaming progress back.
+                    A per-download update check (short timeout) runs
+                    first; a failed check never blocks the download.
   * probe        -- `yt-dlp -J` format listing for a URL.
   * version      -- local yt-dlp.exe version string.
 
@@ -41,6 +43,15 @@ ASSET_NAME = "yt-dlp.exe"
 USER_AGENT = "yt-dl-chrome-native-host"
 MIN_BINARY_BYTES = 10 * 1024 * 1024  # downloaded binary must be larger than this
 MAX_MESSAGE_BYTES = 1024 * 1024      # native messaging inbound cap
+
+# Seconds allowed for the GitHub API call made right before a download. Kept
+# short on purpose: the check must never meaningfully delay the user's video,
+# so a slow or unreachable GitHub API just skips the update. (urllib's timeout
+# is per socket operation, so this caps each stall, not the total.)
+DOWNLOAD_UPDATE_TIMEOUT = 5
+# Default for the explicit "check_update" action (startup worker): fire-and-
+# forget, so it can afford a patient timeout without hurting anything.
+CHECK_UPDATE_TIMEOUT = 30
 
 QUALITY_HEIGHTS = {"1080p": 1080, "720p": 720}
 VALID_QUALITIES = ("best", "1080p", "720p", "audio")
@@ -198,12 +209,13 @@ def parse_release(release: dict) -> dict:
     return {"version": tag.lstrip("vV"), "tag": tag, "url": url}
 
 
-def fetch_latest_release(url: str = GITHUB_LATEST_URL) -> dict:
+def fetch_latest_release(url: str = GITHUB_LATEST_URL,
+                         timeout: int = CHECK_UPDATE_TIMEOUT) -> dict:
     """GET the GitHub releases/latest JSON (User-Agent header is required)."""
     req = urllib.request.Request(
         url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.load(resp)
 
 
@@ -221,7 +233,10 @@ def replace_binary(new_path, target=YTDLP_PATH) -> None:
 
     Renames the old binary to *.old, moves the new one in, deletes *.old.
     If the final move fails the old binary is RESTORED - a failed update must
-    never leave the user with no yt-dlp.exe at all.
+    never leave the user with no yt-dlp.exe at all. A concurrent updater (the
+    startup check runs in a DIFFERENT host process than a download-time
+    check) may have already moved the old binary away between our exists()
+    probe and our rename; that is not an error - just place ours directly.
     """
     new_path, target = Path(new_path), Path(target)
     if target.exists():
@@ -230,7 +245,14 @@ def replace_binary(new_path, target=YTDLP_PATH) -> None:
             os.remove(old)
         except FileNotFoundError:
             pass
-        os.rename(target, old)
+        try:
+            os.rename(target, old)
+        except FileNotFoundError:
+            # Another process already moved/removed it: nothing to keep or
+            # restore. A single os.replace is atomic on Windows, so the
+            # binary is never missing when we're done.
+            os.replace(new_path, target)
+            return
         try:
             os.replace(new_path, target)
         except OSError:
@@ -251,15 +273,19 @@ def replace_binary(new_path, target=YTDLP_PATH) -> None:
         os.replace(new_path, target)
 
 
-def check_update(exe_path=YTDLP_PATH, fetch=None, downloader=None) -> dict:
+def check_update(exe_path=YTDLP_PATH, fetch=None, downloader=None,
+                 timeout=CHECK_UPDATE_TIMEOUT) -> dict:
     """Check GitHub for a newer yt-dlp release and self-update if needed.
 
     Returns {updated, from, to, error}. `fetch`/`downloader` are
-    injectable for tests.
+    injectable for tests; `timeout` only applies to the built-in GitHub
+    fetcher (the startup action is patient, the per-download check passes a
+    short timeout so it can never meaningfully delay a download).
     """
     result = {"updated": False, "from": None, "to": None, "error": None}
     try:
-        release = parse_release(fetch() if fetch is not None else fetch_latest_release())
+        release = parse_release(fetch() if fetch is not None
+                                else fetch_latest_release(timeout=timeout))
         result["to"] = release["version"]
         local = get_local_version(exe_path)
         result["from"] = local
@@ -468,6 +494,16 @@ def main(stdin=None, stdout=None) -> int:
         sink = _Sink(stdout)
         try:
             if msg.get("action") == "download":
+                # Per-download update check (AGENTS.md requirement): refresh
+                # yt-dlp.exe before every download. Short timeout so a slow
+                # or offline GitHub never delays the video, and ANY failure
+                # here (exception, error result, race with the startup
+                # updater in another host process) just skips the update —
+                # the download always proceeds.
+                try:
+                    check_update(timeout=DOWNLOAD_UPDATE_TIMEOUT)
+                except Exception:
+                    pass  # the check must never stand between user and download
                 run_download(msg["url"], msg.get("quality", "best"), sink)
             else:
                 sink(handle_message(msg))
